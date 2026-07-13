@@ -1,0 +1,18 @@
+[package]
+name = "gitwatch"
+version = "0.1.0"
+edition = "2024"
+description = "A minimalist terminal UI for watching and staging Git changes"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+crossterm = "0.28"
+ratatui = "0.29"
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[profile.release]
+lto = "thin"
+strip = true

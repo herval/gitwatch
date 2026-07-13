@@ -1,0 +1,575 @@
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use crate::diff::{find_source_line, parse_unified_diff};
+use crate::git::{FileChange, Repo};
+
+const MESSAGE_LIFETIME: Duration = Duration::from_secs(4);
+
+#[derive(Debug)]
+pub struct Notice {
+    pub text: String,
+    pub error: bool,
+    created_at: Instant,
+}
+
+#[derive(Debug)]
+pub struct DiffView {
+    pub path: std::path::PathBuf,
+    pub title: String,
+    pub text: String,
+    pub vertical: u16,
+    pub horizontal: u16,
+    pub viewport_height: u16,
+    pub goto_line: Option<String>,
+    pub search_input: Option<String>,
+    pub search_query: Option<String>,
+}
+
+impl DiffView {
+    pub fn line_count(&self) -> usize {
+        self.text.lines().count().max(1)
+    }
+
+    fn max_vertical(&self) -> u16 {
+        self.line_count()
+            .saturating_sub(self.viewport_height as usize)
+            .min(u16::MAX as usize) as u16
+    }
+
+    fn clamp_scroll(&mut self) {
+        self.vertical = self.vertical.min(self.max_vertical());
+    }
+}
+
+#[derive(Debug)]
+pub enum Screen {
+    List,
+    Diff(DiffView),
+    Help,
+    Commit(String),
+}
+
+pub struct App {
+    pub repo: Repo,
+    pub branch: String,
+    pub changes: Vec<FileChange>,
+    pub selected: usize,
+    pub screen: Screen,
+    pub notice: Option<Notice>,
+    pub should_quit: bool,
+}
+
+impl App {
+    pub fn new(repo: Repo) -> Self {
+        let branch = repo.branch();
+        let mut app = Self {
+            repo,
+            branch,
+            changes: Vec::new(),
+            selected: 0,
+            screen: Screen::List,
+            notice: None,
+            should_quit: false,
+        };
+        app.refresh();
+        app
+    }
+
+    #[cfg(test)]
+    pub fn test(repo: Repo, changes: Vec<FileChange>) -> Self {
+        Self {
+            repo,
+            branch: "main".into(),
+            changes,
+            selected: 0,
+            screen: Screen::List,
+            notice: None,
+            should_quit: false,
+        }
+    }
+
+    pub fn selected_change(&self) -> Option<&FileChange> {
+        self.changes.get(self.selected)
+    }
+
+    pub fn refresh(&mut self) {
+        let selected_path = match &self.screen {
+            Screen::Diff(diff) => Some(diff.path.clone()),
+            _ => self.selected_change().map(|change| change.path.clone()),
+        };
+        match self.repo.changes() {
+            Ok(changes) => {
+                self.changes = changes;
+                self.branch = self.repo.branch();
+                self.selected = selected_path
+                    .as_ref()
+                    .and_then(|path| self.changes.iter().position(|change| &change.path == path))
+                    .unwrap_or_else(|| self.selected.min(self.changes.len().saturating_sub(1)));
+                self.refresh_open_diff();
+            }
+            Err(error) => self.set_notice(error.to_string(), true),
+        }
+    }
+
+    pub fn expire_notice(&mut self) {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| notice.created_at.elapsed() >= MESSAGE_LIFETIME)
+        {
+            self.notice = None;
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if matches!(key.kind, KeyEventKind::Release) {
+            return;
+        }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
+            return;
+        }
+        match self.screen {
+            Screen::List => self.handle_list_key(key),
+            Screen::Diff(_) => self.handle_diff_key(key),
+            Screen::Help => self.handle_help_key(key),
+            Screen::Commit(_) => self.handle_commit_key(key),
+        }
+    }
+
+    fn handle_list_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !self.changes.is_empty() {
+                    self.selected = (self.selected + 1).min(self.changes.len() - 1);
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.selected = self.selected.saturating_sub(1);
+            }
+            KeyCode::Home | KeyCode::Char('g') => self.selected = 0,
+            KeyCode::End | KeyCode::Char('G') => {
+                self.selected = self.changes.len().saturating_sub(1);
+            }
+            KeyCode::Enter => self.open_diff(),
+            KeyCode::Char('a') => {
+                let result = self
+                    .selected_change()
+                    .cloned()
+                    .map(|change| self.repo.stage(&change))
+                    .unwrap_or_else(|| Err(anyhow::anyhow!("there are no changes to stage")));
+                self.finish_action(result);
+            }
+            KeyCode::Char('u') => {
+                let result = self
+                    .selected_change()
+                    .cloned()
+                    .map(|change| self.repo.unstage(&change))
+                    .unwrap_or_else(|| Err(anyhow::anyhow!("there are no changes to unstage")));
+                self.finish_action(result);
+            }
+            KeyCode::Char('A') => {
+                let result = if self.changes.is_empty() {
+                    Err(anyhow::anyhow!("there are no changes to stage"))
+                } else {
+                    self.repo.stage_all()
+                };
+                self.finish_action(result);
+            }
+            KeyCode::Char('U') => {
+                let result = if self.changes.iter().any(FileChange::is_staged) {
+                    self.repo.unstage_all()
+                } else {
+                    Err(anyhow::anyhow!("there are no staged changes"))
+                };
+                self.finish_action(result);
+            }
+            KeyCode::Char('c') => {
+                if self.changes.iter().any(FileChange::is_staged) {
+                    self.screen = Screen::Commit(String::new());
+                } else {
+                    self.set_notice("there are no staged changes to commit".into(), true);
+                }
+            }
+            KeyCode::Char('r') => self.refresh(),
+            KeyCode::Char('?') => self.screen = Screen::Help,
+            _ => {}
+        }
+    }
+
+    fn handle_diff_key(&mut self, key: KeyEvent) {
+        if matches!(&self.screen, Screen::Diff(diff) if diff.search_input.is_some()) {
+            self.handle_search_key(key);
+            return;
+        }
+        if matches!(&self.screen, Screen::Diff(diff) if diff.goto_line.is_some()) {
+            self.handle_goto_line_key(key);
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.screen = Screen::List;
+                return;
+            }
+            KeyCode::Char('n') => {
+                self.open_adjacent_diff(true);
+                return;
+            }
+            KeyCode::Char('p') => {
+                self.open_adjacent_diff(false);
+                return;
+            }
+            KeyCode::Char(':') => {
+                if let Screen::Diff(diff) = &mut self.screen {
+                    diff.goto_line = Some(String::new());
+                }
+                return;
+            }
+            KeyCode::Char('/') => {
+                if let Screen::Diff(diff) = &mut self.screen {
+                    diff.search_input = Some(diff.search_query.clone().unwrap_or_default());
+                }
+                return;
+            }
+            KeyCode::Char('r') => {
+                self.refresh();
+                return;
+            }
+            _ => {}
+        }
+
+        let Screen::Diff(diff) = &mut self.screen else {
+            return;
+        };
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                diff.vertical = diff.vertical.saturating_add(1);
+                diff.clamp_scroll();
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                diff.vertical = diff.vertical.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                diff.vertical = diff
+                    .vertical
+                    .saturating_add(diff.viewport_height.saturating_sub(1));
+                diff.clamp_scroll();
+            }
+            KeyCode::PageUp => {
+                diff.vertical = diff
+                    .vertical
+                    .saturating_sub(diff.viewport_height.saturating_sub(1));
+            }
+            KeyCode::Home | KeyCode::Char('g') => diff.vertical = 0,
+            KeyCode::End | KeyCode::Char('G') => diff.vertical = diff.max_vertical(),
+            KeyCode::Right | KeyCode::Char('l') => {
+                diff.horizontal = diff.horizontal.saturating_add(4)
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                diff.horizontal = diff.horizontal.saturating_sub(4)
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_search_key(&mut self, key: KeyEvent) {
+        let Screen::Diff(diff) = &mut self.screen else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => diff.search_input = None,
+            KeyCode::Enter => {
+                let query = diff.search_input.take().unwrap_or_default();
+                if query.is_empty() {
+                    return;
+                }
+                let lines: Vec<&str> = diff.text.lines().collect();
+                let start = (diff.vertical as usize + 1).min(lines.len());
+                let found = (start..lines.len())
+                    .chain(0..start)
+                    .find(|index| lines[*index].contains(&query));
+                if let Some(line) = found {
+                    diff.vertical = line.min(diff.max_vertical() as usize) as u16;
+                    diff.search_query = Some(query);
+                } else {
+                    self.set_notice(format!("no matches for /{query}"), true);
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(input) = &mut diff.search_input {
+                    input.pop();
+                }
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Some(input) = &mut diff.search_input
+                    && input.chars().count() < 200
+                {
+                    input.push(character);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_goto_line_key(&mut self, key: KeyEvent) {
+        let Screen::Diff(diff) = &mut self.screen else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => diff.goto_line = None,
+            KeyCode::Enter => {
+                let input = diff.goto_line.take().unwrap_or_default();
+                let Some(requested) = input.parse::<usize>().ok().filter(|line| *line > 0) else {
+                    return;
+                };
+                let lines = parse_unified_diff(&diff.text);
+                let start = diff.vertical as usize;
+                let found = find_source_line(&lines, requested, start);
+                if let Some(line) = found {
+                    diff.vertical = line.min(diff.max_vertical() as usize) as u16;
+                } else {
+                    self.set_notice(
+                        format!("source line {requested} is not present in this diff"),
+                        true,
+                    );
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(input) = &mut diff.goto_line {
+                    input.pop();
+                }
+            }
+            KeyCode::Char(character) if character.is_ascii_digit() => {
+                if let Some(input) = &mut diff.goto_line
+                    && input.len() < 6
+                {
+                    input.push(character);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_help_key(&mut self, key: KeyEvent) {
+        if matches!(
+            key.code,
+            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
+        ) {
+            self.screen = Screen::List;
+        }
+    }
+
+    fn handle_commit_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.screen = Screen::List,
+            KeyCode::Enter => {
+                let message = match &self.screen {
+                    Screen::Commit(message) => message.trim().to_owned(),
+                    _ => return,
+                };
+                if message.is_empty() {
+                    self.set_notice("commit message cannot be empty".into(), true);
+                    return;
+                }
+                let result = self.repo.commit(&message);
+                if result.is_ok() {
+                    self.screen = Screen::List;
+                }
+                self.finish_action(result);
+            }
+            KeyCode::Backspace => {
+                if let Screen::Commit(message) = &mut self.screen {
+                    message.pop();
+                }
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Screen::Commit(message) = &mut self.screen {
+                    message.clear();
+                }
+            }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Screen::Commit(message) = &mut self.screen {
+                    while message.ends_with(char::is_whitespace) {
+                        message.pop();
+                    }
+                    while message
+                        .chars()
+                        .last()
+                        .is_some_and(|value| !value.is_whitespace())
+                    {
+                        message.pop();
+                    }
+                }
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Screen::Commit(message) = &mut self.screen
+                    && message.chars().count() < 200
+                {
+                    message.push(character);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn open_diff(&mut self) {
+        let Some(change) = self.selected_change().cloned() else {
+            return;
+        };
+        match self.repo.diff(&change) {
+            Ok(text) => {
+                self.screen = Screen::Diff(DiffView {
+                    path: change.path.clone(),
+                    title: change.display_path(),
+                    text,
+                    vertical: 0,
+                    horizontal: 0,
+                    viewport_height: 1,
+                    goto_line: None,
+                    search_input: None,
+                    search_query: None,
+                });
+            }
+            Err(error) => self.set_notice(error.to_string(), true),
+        }
+    }
+
+    fn open_adjacent_diff(&mut self, forward: bool) {
+        if self.changes.is_empty() {
+            return;
+        }
+        let current = match &self.screen {
+            Screen::Diff(diff) => self
+                .changes
+                .iter()
+                .position(|change| change.path == diff.path)
+                .unwrap_or(self.selected),
+            _ => self.selected,
+        }
+        .min(self.changes.len() - 1);
+        let adjacent = if forward {
+            (current + 1).min(self.changes.len() - 1)
+        } else {
+            current.saturating_sub(1)
+        };
+        if adjacent != current {
+            self.selected = adjacent;
+            self.open_diff();
+        }
+    }
+
+    fn refresh_open_diff(&mut self) {
+        let Screen::Diff(diff) = &self.screen else {
+            return;
+        };
+        let path = diff.path.clone();
+        let current = self
+            .changes
+            .iter()
+            .find(|change| change.path == path)
+            .cloned();
+        let result = current
+            .as_ref()
+            .map(|change| self.repo.diff(change))
+            .unwrap_or_else(|| Ok("This path no longer has uncommitted changes.".into()));
+        match result {
+            Ok(text) => {
+                if let Screen::Diff(diff) = &mut self.screen {
+                    diff.text = text;
+                    diff.clamp_scroll();
+                }
+            }
+            Err(error) => self.set_notice(error.to_string(), true),
+        }
+    }
+
+    fn finish_action(&mut self, result: anyhow::Result<String>) {
+        match result {
+            Ok(message) => {
+                self.set_notice(message, false);
+                self.refresh();
+            }
+            Err(error) => self.set_notice(error.to_string(), true),
+        }
+    }
+
+    fn set_notice(&mut self, text: String, error: bool) {
+        let text = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        self.notice = Some(Notice {
+            text,
+            error,
+            created_at: Instant::now(),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+
+    #[test]
+    fn next_and_previous_open_adjacent_diffs() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        fs::write(directory.path().join("a.txt"), "a\n").unwrap();
+        fs::write(directory.path().join("b.txt"), "b\n").unwrap();
+
+        let mut app = App::new(Repo::at(directory.path().to_owned()));
+        app.open_diff();
+        assert_eq!(open_diff_path(&app), std::path::Path::new("a.txt"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(open_diff_path(&app), std::path::Path::new("b.txt"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert_eq!(open_diff_path(&app), std::path::Path::new("a.txt"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let Screen::Diff(diff) = &app.screen else {
+            panic!("expected diff screen");
+        };
+        assert!(diff.vertical > 0);
+        assert!(diff.goto_line.is_none());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let Screen::Diff(diff) = &app.screen else {
+            panic!("expected diff screen");
+        };
+        assert_eq!(diff.search_query.as_deref(), Some("a"));
+        assert!(diff.search_input.is_none());
+    }
+
+    fn open_diff_path(app: &App) -> &std::path::Path {
+        match &app.screen {
+            Screen::Diff(diff) => &diff.path,
+            _ => panic!("expected diff screen"),
+        }
+    }
+}

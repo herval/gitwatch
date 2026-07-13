@@ -1,0 +1,72 @@
+# gitwatch
+
+`gitwatch` is a small, minimalist terminal UI for keeping an eye on a Git
+working tree. It shows each changed path once, refreshes automatically, opens
+unified diffs, stages and unstages changes, and commits without leaving the
+terminal UI.
+
+## Install
+
+Gitwatch requires a recent Rust toolchain and Git.
+
+```sh
+make setup
+make install
+```
+
+For development, `make run` builds and launches an optimized binary. Run
+`make help` to see all available commands.
+
+## Usage
+
+Start Gitwatch from anywhere inside the repository to watch:
+
+```sh
+gitwatch
+```
+
+The list combines index and worktree state into one row per path. A path with
+both staged and unstaged edits is labeled `staged + modified`; opening it shows
+the two patches in separate labeled sections. Untracked files are diffed
+against `/dev/null`.
+
+### File list
+
+| Key | Action |
+| --- | --- |
+| `↑` / `↓`, `j` / `k` | Move the selection |
+| `Enter` | Open the selected file's unified diff |
+| `a` | Stage the selected path |
+| `u` | Unstage the selected path without discarding edits |
+| `A` | Stage all changes |
+| `U` | Unstage all changes without discarding edits |
+| `c` | Commit staged changes with an inline message |
+| `r` | Refresh immediately |
+| `?` | Show help |
+| `q` | Quit |
+
+### Diff view
+
+Use `j`/`k` or the arrow keys to scroll, `h`/`l` to scroll horizontally,
+`PgUp`/`PgDn` to move by a page, `g`/`G` to jump to the beginning or end, and
+`n`/`p` to open the next or previous changed file. The fixed gutter shows old
+and new source line numbers. Press `:`, enter a 1-based source line number, and
+press `Enter` to jump directly to it; new-file lines are preferred and deleted
+old-file lines are used as a fallback. `Esc` returns to the list or cancels an
+active prompt. Press `/`, enter a case-sensitive search term, and press `Enter`
+to jump to the next matching diff line; matches remain highlighted.
+
+Gitwatch refreshes every second and preserves the selected path when possible.
+It delegates repository operations to the installed `git` executable, so
+ignore rules, hooks, submodules, and local Git configuration continue to work
+normally. Commit-hook and Git errors are shown in the interface.
+
+## Command-line options
+
+```text
+gitwatch --help
+gitwatch --version
+```
+
+Gitwatch intentionally operates on the current repository and does not accept
+a repository path argument.
