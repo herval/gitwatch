@@ -48,14 +48,19 @@ against `/dev/null`.
 
 ### Diff view
 
-Use `j`/`k` or the arrow keys to scroll, `h`/`l` to scroll horizontally,
-`PgUp`/`PgDn` to move by a page, `g`/`G` to jump to the beginning or end, and
-`n`/`p` to open the next or previous changed file. The fixed gutter shows old
-and new source line numbers. Press `:`, enter a 1-based source line number, and
-press `Enter` to jump directly to it; new-file lines are preferred and deleted
-old-file lines are used as a fallback. `Esc` returns to the list or cancels an
-active prompt. Press `/`, enter a case-sensitive search term, and press `Enter`
-to jump to the next matching diff line; matches remain highlighted.
+Use `j`/`k` or the arrow keys to scroll, `PgUp`/`PgDn` to move by a page,
+`g`/`G` to jump to the beginning or end, and `n`/`p` to open the next or
+previous changed file. The fixed gutter shows old and new source line numbers.
+Press `:`, enter a 1-based source line number, and press `Enter` to jump directly
+to it; new-file lines are preferred and deleted old-file lines are used as a
+fallback. `Esc` returns to the list or cancels an active prompt. Press `/`,
+enter a case-sensitive search term, and press `Enter` to jump to the next
+matching diff line; matches remain highlighted.
+
+Long diff lines wrap to the live visible pane width by default, with
+continuation rows aligned to the line-number gutter. Wrapping recalculates when
+the terminal is resized. Press `w` to toggle it; when wrapping is off, use
+`h`/`l` or the left/right arrow keys to scroll horizontally.
 
 Gitwatch refreshes every second and preserves the selected path when possible.
 It delegates repository operations to the installed `git` executable, so

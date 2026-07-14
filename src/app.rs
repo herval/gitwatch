@@ -2,7 +2,10 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::diff::{find_source_line, parse_unified_diff};
+use crate::diff::{
+    DisplayLine, find_source_line, layout_diff, logical_index_at_visual, parse_unified_diff,
+    visual_index_for_logical,
+};
 use crate::git::{FileChange, Repo};
 
 const MESSAGE_LIFETIME: Duration = Duration::from_secs(4);
@@ -25,11 +28,13 @@ pub struct DiffView {
     pub goto_line: Option<String>,
     pub search_input: Option<String>,
     pub search_query: Option<String>,
+    pub wrap: bool,
+    pub content_width: u16,
 }
 
 impl DiffView {
     pub fn line_count(&self) -> usize {
-        self.text.lines().count().max(1)
+        self.display_lines().len().max(1)
     }
 
     fn max_vertical(&self) -> u16 {
@@ -40,6 +45,41 @@ impl DiffView {
 
     fn clamp_scroll(&mut self) {
         self.vertical = self.vertical.min(self.max_vertical());
+    }
+
+    fn display_lines(&self) -> Vec<DisplayLine> {
+        layout_diff(
+            &parse_unified_diff(&self.text),
+            self.content_width.max(1) as usize,
+            self.wrap,
+        )
+    }
+
+    fn logical_at_scroll(&self) -> usize {
+        logical_index_at_visual(&self.display_lines(), self.vertical as usize)
+    }
+
+    fn scroll_to_logical(&mut self, logical: usize) {
+        self.vertical = visual_index_for_logical(&self.display_lines(), logical)
+            .min(self.max_vertical() as usize) as u16;
+    }
+
+    pub fn set_content_width(&mut self, width: u16) {
+        let width = width.max(1);
+        if self.content_width != width {
+            let logical = self.logical_at_scroll();
+            self.content_width = width;
+            self.scroll_to_logical(logical);
+        }
+    }
+
+    fn toggle_wrap(&mut self) {
+        let logical = self.logical_at_scroll();
+        self.wrap = !self.wrap;
+        if self.wrap {
+            self.horizontal = 0;
+        }
+        self.scroll_to_logical(logical);
     }
 }
 
@@ -253,6 +293,12 @@ impl App {
                 }
                 return;
             }
+            KeyCode::Char('w') => {
+                if let Screen::Diff(diff) = &mut self.screen {
+                    diff.toggle_wrap();
+                }
+                return;
+            }
             KeyCode::Char('r') => {
                 self.refresh();
                 return;
@@ -284,11 +330,11 @@ impl App {
             }
             KeyCode::Home | KeyCode::Char('g') => diff.vertical = 0,
             KeyCode::End | KeyCode::Char('G') => diff.vertical = diff.max_vertical(),
-            KeyCode::Right | KeyCode::Char('l') => {
-                diff.horizontal = diff.horizontal.saturating_add(4)
+            KeyCode::Right | KeyCode::Char('l') if !diff.wrap => {
+                diff.horizontal = diff.horizontal.saturating_add(4);
             }
-            KeyCode::Left | KeyCode::Char('h') => {
-                diff.horizontal = diff.horizontal.saturating_sub(4)
+            KeyCode::Left | KeyCode::Char('h') if !diff.wrap => {
+                diff.horizontal = diff.horizontal.saturating_sub(4);
             }
             _ => {}
         }
@@ -306,12 +352,12 @@ impl App {
                     return;
                 }
                 let lines: Vec<&str> = diff.text.lines().collect();
-                let start = (diff.vertical as usize + 1).min(lines.len());
+                let start = (diff.logical_at_scroll() + 1).min(lines.len());
                 let found = (start..lines.len())
                     .chain(0..start)
                     .find(|index| lines[*index].contains(&query));
                 if let Some(line) = found {
-                    diff.vertical = line.min(diff.max_vertical() as usize) as u16;
+                    diff.scroll_to_logical(line);
                     diff.search_query = Some(query);
                 } else {
                     self.set_notice(format!("no matches for /{query}"), true);
@@ -349,10 +395,10 @@ impl App {
                     return;
                 };
                 let lines = parse_unified_diff(&diff.text);
-                let start = diff.vertical as usize;
+                let start = diff.logical_at_scroll();
                 let found = find_source_line(&lines, requested, start);
                 if let Some(line) = found {
-                    diff.vertical = line.min(diff.max_vertical() as usize) as u16;
+                    diff.scroll_to_logical(line);
                 } else {
                     self.set_notice(
                         format!("source line {requested} is not present in this diff"),
@@ -474,6 +520,8 @@ impl App {
                     goto_line: None,
                     search_input: None,
                     search_query: None,
+                    wrap: true,
+                    content_width: 80,
                 });
             }
             Err(error) => self.set_notice(error.to_string(), true),
@@ -599,6 +647,23 @@ mod tests {
         };
         assert_eq!(diff.search_query.as_deref(), Some("a"));
         assert!(diff.search_input.is_none());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        let Screen::Diff(diff) = &app.screen else {
+            panic!("expected diff screen");
+        };
+        assert!(!diff.wrap);
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        let Screen::Diff(diff) = &app.screen else {
+            panic!("expected diff screen");
+        };
+        assert_eq!(diff.horizontal, 4);
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        let Screen::Diff(diff) = &app.screen else {
+            panic!("expected diff screen");
+        };
+        assert!(diff.wrap);
+        assert_eq!(diff.horizontal, 0);
     }
 
     fn open_diff_path(app: &App) -> &std::path::Path {

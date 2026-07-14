@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 
 use crate::app::{App, Screen};
-use crate::diff::{DiffLine, parse_unified_diff};
+use crate::diff::{DiffLine, DisplayLine, layout_diff, parse_unified_diff};
 use crate::git::{DiffStat, FileChange};
 
 const ACCENT: Color = Color::Blue;
@@ -200,11 +200,6 @@ fn draw_diff(frame: &mut Frame<'_>, app: &mut App) {
     let Screen::Diff(diff) = &mut app.screen else {
         return;
     };
-    diff.viewport_height = body.height.max(1);
-    let max_scroll = diff
-        .line_count()
-        .saturating_sub(diff.viewport_height as usize);
-    diff.vertical = diff.vertical.min(max_scroll.min(u16::MAX as usize) as u16);
     let numbered_lines = parse_unified_diff(&diff.text);
     let number_width = numbered_lines
         .iter()
@@ -215,6 +210,18 @@ fn draw_diff(frame: &mut Frame<'_>, app: &mut App) {
         .to_string()
         .len()
         .max(2);
+    let [gutter, content] = Layout::horizontal([
+        Constraint::Length((number_width * 2 + 3) as u16),
+        Constraint::Min(1),
+    ])
+    .areas(body);
+    diff.viewport_height = body.height.max(1);
+    diff.set_content_width(content.width);
+    let displayed_lines = layout_diff(&numbered_lines, diff.content_width as usize, diff.wrap);
+    let max_scroll = displayed_lines
+        .len()
+        .saturating_sub(diff.viewport_height as usize);
+    diff.vertical = diff.vertical.min(max_scroll.min(u16::MAX as usize) as u16);
 
     frame.render_widget(
         Paragraph::new(vec![
@@ -233,25 +240,24 @@ fn draw_diff(frame: &mut Frame<'_>, app: &mut App) {
                 ),
             ]),
             source_location(
-                &numbered_lines,
+                &displayed_lines,
                 diff.vertical as usize,
                 diff.viewport_height as usize,
             ),
         ]),
         header,
     );
-    let [gutter, content] = Layout::horizontal([
-        Constraint::Length((number_width * 2 + 3) as u16),
-        Constraint::Min(1),
-    ])
-    .areas(body);
     frame.render_widget(
-        Paragraph::new(diff_gutter(&numbered_lines, number_width)).scroll((diff.vertical, 0)),
+        Paragraph::new(diff_gutter(&displayed_lines, number_width)).scroll((diff.vertical, 0)),
         gutter,
     );
     frame.render_widget(
-        Paragraph::new(diff_text(&diff.text, diff.search_query.as_deref()))
-            .scroll((diff.vertical, diff.horizontal)),
+        Paragraph::new(diff_text(
+            &displayed_lines,
+            &numbered_lines,
+            diff.search_query.as_deref(),
+        ))
+        .scroll((diff.vertical, if diff.wrap { 0 } else { diff.horizontal })),
         content,
     );
     if let Some(input) = &diff.search_input {
@@ -287,11 +293,11 @@ fn draw_diff(frame: &mut Frame<'_>, app: &mut App) {
                 Style::default().fg(if error { Color::Red } else { Color::Green }),
             )
         } else {
-            Line::from(vec![
-                key("j/k"),
-                label(" scroll   "),
-                key("h/l"),
-                label(" horizontal   "),
+            let mut spans = vec![key("j/k"), label(" scroll   ")];
+            if !diff.wrap {
+                spans.extend([key("h/l"), label(" horizontal   ")]);
+            }
+            spans.extend([
                 key("PgUp/PgDn"),
                 label(" page   "),
                 key("g/G"),
@@ -299,20 +305,27 @@ fn draw_diff(frame: &mut Frame<'_>, app: &mut App) {
                 key("n/p"),
                 label(" file   "),
                 key(":"),
-                label(" source line   "),
+                label(" line   "),
                 key("/"),
                 label(" search   "),
+                key("w"),
+                label(if diff.wrap {
+                    " wrap:on   "
+                } else {
+                    " wrap:off   "
+                }),
                 key("r"),
                 label(" refresh   "),
                 key("Esc"),
                 label(" back"),
-            ])
+            ]);
+            Line::from(spans)
         };
         frame.render_widget(Paragraph::new(footer_line), footer);
     }
 }
 
-fn source_location(lines: &[DiffLine], start: usize, height: usize) -> Line<'static> {
+fn source_location(lines: &[DisplayLine], start: usize, height: usize) -> Line<'static> {
     let source = lines
         .iter()
         .skip(start)
@@ -330,25 +343,25 @@ fn source_location(lines: &[DiffLine], start: usize, height: usize) -> Line<'sta
     Line::styled(location, Style::default().fg(MUTED))
 }
 
-fn diff_gutter(lines: &[DiffLine], width: usize) -> Text<'static> {
+fn diff_gutter(lines: &[DisplayLine], width: usize) -> Text<'static> {
     Text::from(
         lines
             .iter()
             .map(|line| {
-                let old = line
-                    .old_line
+                let displayed_old = (!line.continuation).then_some(line.old_line).flatten();
+                let displayed_new = (!line.continuation).then_some(line.new_line).flatten();
+                let old = displayed_old
                     .map(|number| format!("{number:>width$}"))
                     .unwrap_or_else(|| " ".repeat(width));
-                let new = line
-                    .new_line
+                let new = displayed_new
                     .map(|number| format!("{number:>width$}"))
                     .unwrap_or_else(|| " ".repeat(width));
-                let old_color = if line.old_line.is_some() && line.new_line.is_none() {
+                let old_color = if displayed_old.is_some() && displayed_new.is_none() {
                     Color::Red
                 } else {
                     MUTED
                 };
-                let new_color = if line.new_line.is_some() && line.old_line.is_none() {
+                let new_color = if displayed_new.is_some() && displayed_old.is_none() {
                     Color::Green
                 } else {
                     MUTED
@@ -364,29 +377,34 @@ fn diff_gutter(lines: &[DiffLine], width: usize) -> Text<'static> {
     )
 }
 
-fn diff_text(value: &str, query: Option<&str>) -> Text<'static> {
+fn diff_text(
+    displayed: &[DisplayLine],
+    logical: &[DiffLine],
+    query: Option<&str>,
+) -> Text<'static> {
     Text::from(
-        value
-            .lines()
+        displayed
+            .iter()
             .map(|line| {
-                let style = if line.starts_with("──") {
+                let source = &logical[line.logical_index].text;
+                let style = if source.starts_with("──") {
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-                } else if line.starts_with("@@") {
+                } else if source.starts_with("@@") {
                     Style::default().fg(Color::Cyan)
-                } else if line.starts_with("+++") || line.starts_with("---") {
+                } else if source.starts_with("+++") || source.starts_with("---") {
                     Style::default()
                         .fg(Color::Blue)
                         .add_modifier(Modifier::BOLD)
-                } else if line.starts_with('+') {
+                } else if source.starts_with('+') {
                     Style::default().fg(Color::Green)
-                } else if line.starts_with('-') {
+                } else if source.starts_with('-') {
                     Style::default().fg(Color::Red)
-                } else if line.starts_with("diff ") || line.starts_with("index ") {
+                } else if source.starts_with("diff ") || source.starts_with("index ") {
                     Style::default().fg(MUTED)
                 } else {
                     Style::default()
                 };
-                highlighted_line(line, style, query)
+                highlighted_line(&line.text, style, query)
             })
             .collect::<Vec<_>>(),
     )
@@ -628,10 +646,44 @@ mod tests {
             goto_line: None,
             search_input: None,
             search_query: None,
+            wrap: true,
+            content_width: 80,
         });
         let rendered = render(&mut app, 100, 12);
         assert!(rendered.contains("n/p"));
         assert!(rendered.contains("file"));
+    }
+
+    #[test]
+    fn wrapping_tracks_the_live_diff_pane_width() {
+        let mut app = App::test(Repo::at(PathBuf::from("/tmp/project")), vec![]);
+        app.screen = Screen::Diff(crate::app::DiffView {
+            path: PathBuf::from("src/main.rs"),
+            title: "src/main.rs".into(),
+            text: format!("@@ -1 +1 @@\n-{}\n+{}", "a".repeat(150), "b".repeat(150)),
+            vertical: 0,
+            horizontal: 0,
+            viewport_height: 1,
+            goto_line: None,
+            search_input: None,
+            search_query: None,
+            wrap: true,
+            content_width: 80,
+        });
+
+        render(&mut app, 60, 12);
+        let Screen::Diff(diff) = &app.screen else {
+            panic!("expected diff screen");
+        };
+        assert_eq!(diff.content_width, 53);
+        let narrow_line_count = diff.line_count();
+
+        render(&mut app, 100, 12);
+        let Screen::Diff(diff) = &app.screen else {
+            panic!("expected diff screen");
+        };
+        assert_eq!(diff.content_width, 93);
+        assert!(diff.line_count() < narrow_line_count);
     }
 
     fn render(app: &mut App, width: u16, height: u16) -> String {

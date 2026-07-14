@@ -5,6 +5,15 @@ pub struct DiffLine {
     pub new_line: Option<usize>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisplayLine {
+    pub text: String,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub logical_index: usize,
+    pub continuation: bool,
+}
+
 pub fn parse_unified_diff(value: &str) -> Vec<DiffLine> {
     let mut old_line = None;
     let mut new_line = None;
@@ -47,6 +56,68 @@ pub fn parse_unified_diff(value: &str) -> Vec<DiffLine> {
 pub fn find_source_line(lines: &[DiffLine], target: usize, start: usize) -> Option<usize> {
     find_rotated(lines, start, |line| line.new_line == Some(target))
         .or_else(|| find_rotated(lines, start, |line| line.old_line == Some(target)))
+}
+
+pub fn layout_diff(lines: &[DiffLine], width: usize, wrap: bool) -> Vec<DisplayLine> {
+    lines
+        .iter()
+        .enumerate()
+        .flat_map(|(logical_index, line)| {
+            let chunks = if wrap {
+                wrap_text(&line.text, width.max(1))
+            } else {
+                vec![line.text.clone()]
+            };
+            chunks
+                .into_iter()
+                .enumerate()
+                .map(move |(chunk_index, text)| DisplayLine {
+                    text,
+                    old_line: line.old_line,
+                    new_line: line.new_line,
+                    logical_index,
+                    continuation: chunk_index > 0,
+                })
+        })
+        .collect()
+}
+
+pub fn logical_index_at_visual(lines: &[DisplayLine], visual: usize) -> usize {
+    lines
+        .get(visual.min(lines.len().saturating_sub(1)))
+        .map(|line| line.logical_index)
+        .unwrap_or(0)
+}
+
+pub fn visual_index_for_logical(lines: &[DisplayLine], logical: usize) -> usize {
+    lines
+        .iter()
+        .position(|line| line.logical_index == logical)
+        .unwrap_or(0)
+}
+
+fn wrap_text(value: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+
+    if value.is_empty() {
+        return vec![String::new()];
+    }
+    let mut chunks = Vec::new();
+    let mut chunk = String::new();
+    let mut chunk_width = 0;
+    for character in value.chars() {
+        let character_width = character.width().unwrap_or(0);
+        if !chunk.is_empty() && chunk_width + character_width > width {
+            chunks.push(std::mem::take(&mut chunk));
+            chunk_width = 0;
+        }
+        chunk.push(character);
+        chunk_width += character_width;
+    }
+    if !chunk.is_empty() {
+        chunks.push(chunk);
+    }
+    chunks
 }
 
 fn find_rotated(
@@ -105,5 +176,27 @@ mod tests {
         assert_eq!(find_source_line(&lines, 1, 3), Some(6));
         assert_eq!(find_source_line(&lines, 1, 7), Some(2));
         assert_eq!(find_source_line(&lines, 99, 0), None);
+    }
+
+    #[test]
+    fn wraps_content_and_only_numbers_the_first_visual_row() {
+        let lines = vec![DiffLine {
+            text: "+abcdefgh".into(),
+            old_line: None,
+            new_line: Some(7),
+        }];
+        let displayed = layout_diff(&lines, 4, true);
+        assert_eq!(
+            displayed
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["+abc", "defg", "h"]
+        );
+        assert_eq!(displayed[0].new_line, Some(7));
+        assert_eq!(displayed[1].new_line, Some(7));
+        assert!(displayed[1].continuation);
+        assert_eq!(logical_index_at_visual(&displayed, 2), 0);
+        assert_eq!(visual_index_for_logical(&displayed, 0), 0);
     }
 }
