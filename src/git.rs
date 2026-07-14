@@ -253,6 +253,37 @@ impl Repo {
         Ok(format!("unstaged {}", change.display_path()))
     }
 
+    pub fn discard(&self, change: &FileChange) -> Result<String> {
+        if !change.has_unstaged() {
+            bail!(
+                "{} has no unstaged changes to discard",
+                change.display_path()
+            );
+        }
+        if change.is_untracked() {
+            let args = [
+                OsString::from("clean"),
+                OsString::from("-f"),
+                OsString::from("--"),
+                change.path.as_os_str().to_owned(),
+            ];
+            self.git_write_os(&args)?;
+            Ok(format!("deleted untracked {}", change.display_path()))
+        } else {
+            let args = [
+                OsString::from("restore"),
+                OsString::from("--worktree"),
+                OsString::from("--"),
+                change.path.as_os_str().to_owned(),
+            ];
+            self.git_write_os(&args)?;
+            Ok(format!(
+                "discarded unstaged changes in {}",
+                change.display_path()
+            ))
+        }
+    }
+
     pub fn stage_all(&self) -> Result<String> {
         self.git_write(&["add", "-A", "--", ":/"])?;
         Ok("staged all changes".into())
@@ -719,6 +750,47 @@ mod tests {
         assert_eq!(changes.len(), 2);
         assert!(directory.path().join("new.txt").exists());
         assert!(!directory.path().join("old.txt").exists());
+    }
+
+    #[test]
+    fn discard_restores_index_content_and_deletes_untracked_files() {
+        let directory = tempfile::tempdir().unwrap();
+        git(directory.path(), &["init", "-q"]);
+        git(directory.path(), &["config", "user.name", "Gitwatch Tests"]);
+        git(
+            directory.path(),
+            &["config", "user.email", "gitwatch@example.com"],
+        );
+        let tracked_path = directory.path().join("tracked.txt");
+        fs::write(&tracked_path, "committed\n").unwrap();
+        git(directory.path(), &["add", "tracked.txt"]);
+        git(directory.path(), &["commit", "-qm", "initial"]);
+        fs::write(&tracked_path, "staged\n").unwrap();
+        git(directory.path(), &["add", "tracked.txt"]);
+        fs::write(&tracked_path, "unstaged\n").unwrap();
+        let untracked_path = directory.path().join("untracked.txt");
+        fs::write(&untracked_path, "temporary\n").unwrap();
+
+        let repo = Repo::at(directory.path().to_owned());
+        let changes = repo.changes().unwrap();
+        let tracked = changes
+            .iter()
+            .find(|change| change.path == Path::new("tracked.txt"))
+            .unwrap();
+        repo.discard(tracked).unwrap();
+        assert_eq!(fs::read_to_string(&tracked_path).unwrap(), "staged\n");
+        assert!(repo.changes().unwrap().iter().any(|change| {
+            change.path == Path::new("tracked.txt") && change.is_staged() && !change.has_unstaged()
+        }));
+
+        let untracked = repo
+            .changes()
+            .unwrap()
+            .into_iter()
+            .find(|change| change.path == Path::new("untracked.txt"))
+            .unwrap();
+        repo.discard(&untracked).unwrap();
+        assert!(!untracked_path.exists());
     }
 
     fn git(path: &Path, args: &[&str]) {

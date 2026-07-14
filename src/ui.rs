@@ -29,6 +29,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             match app.screen {
                 Screen::Help => draw_help(frame),
                 Screen::Commit(_) => draw_commit(frame, app),
+                Screen::ConfirmDiscard(_) => draw_discard(frame, app),
                 _ => {}
             }
         }
@@ -108,14 +109,16 @@ fn draw_list(frame: &mut Frame<'_>, app: &App) {
     let help = Line::from(vec![
         key("Enter"),
         label(" diff   "),
-        key("a"),
+        key("s"),
         label(" stage   "),
         key("u"),
         label(" unstage   "),
-        key("A"),
+        key("S"),
         label(" stage all   "),
         key("U"),
         label(" unstage all   "),
+        key("d"),
+        label(" discard   "),
         key("c"),
         label(" commit   "),
         key("?"),
@@ -428,8 +431,9 @@ fn draw_help(frame: &mut Frame<'_>) {
         Line::raw(""),
         help_line("↑/↓, j/k", "select a changed path"),
         help_line("Enter", "view its staged and unstaged patches"),
-        help_line("a / u", "stage or unstage the selected path"),
-        help_line("A / U", "stage or unstage all paths"),
+        help_line("s / u", "stage or unstage the selected path"),
+        help_line("S / U", "stage or unstage all paths"),
+        help_line("d", "discard unstaged changes in the selected path"),
         help_line("c", "commit staged changes"),
         help_line("r", "refresh immediately"),
         help_line("?", "show or close this help"),
@@ -493,6 +497,46 @@ fn draw_commit(frame: &mut Frame<'_>, app: &App) {
         .count()
         .min(prompt.width.saturating_sub(3) as usize) as u16;
     frame.set_cursor_position(Position::new(prompt.x + 1 + cursor_offset, prompt.y + 1));
+}
+
+fn draw_discard(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(frame.area(), 72, 7);
+    frame.render_widget(Clear, area);
+    let Screen::ConfirmDiscard(change) = &app.screen else {
+        return;
+    };
+    let action = if change.is_untracked() {
+        format!("Permanently delete untracked {}?", change.display_path())
+    } else {
+        format!("Discard unstaged changes in {}?", change.display_path())
+    };
+    let warning = if change.is_untracked() {
+        "This file is not recoverable through Git."
+    } else {
+        "Staged changes are preserved. Discarded worktree edits are not."
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled(action, Style::default().add_modifier(Modifier::BOLD)),
+            Line::raw(""),
+            Line::styled(warning, Style::default().fg(Color::Red)),
+            Line::raw(""),
+            Line::from(vec![
+                key("y/Enter"),
+                label(" confirm   "),
+                key("n/Esc"),
+                label(" cancel"),
+            ]),
+        ])
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Red))
+                .title(" Discard changes "),
+        )
+        .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn help_line<'a>(shortcut: &'a str, description: &'a str) -> Line<'a> {

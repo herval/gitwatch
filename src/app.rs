@@ -49,6 +49,7 @@ pub enum Screen {
     Diff(DiffView),
     Help,
     Commit(String),
+    ConfirmDiscard(FileChange),
 }
 
 pub struct App {
@@ -136,6 +137,7 @@ impl App {
             Screen::Diff(_) => self.handle_diff_key(key),
             Screen::Help => self.handle_help_key(key),
             Screen::Commit(_) => self.handle_commit_key(key),
+            Screen::ConfirmDiscard(_) => self.handle_discard_key(key),
         }
     }
 
@@ -155,7 +157,7 @@ impl App {
                 self.selected = self.changes.len().saturating_sub(1);
             }
             KeyCode::Enter => self.open_diff(),
-            KeyCode::Char('a') => {
+            KeyCode::Char('s') => {
                 let result = self
                     .selected_change()
                     .cloned()
@@ -171,7 +173,7 @@ impl App {
                     .unwrap_or_else(|| Err(anyhow::anyhow!("there are no changes to unstage")));
                 self.finish_action(result);
             }
-            KeyCode::Char('A') => {
+            KeyCode::Char('S') => {
                 let result = if self.changes.is_empty() {
                     Err(anyhow::anyhow!("there are no changes to stage"))
                 } else {
@@ -186,6 +188,23 @@ impl App {
                     Err(anyhow::anyhow!("there are no staged changes"))
                 };
                 self.finish_action(result);
+            }
+            KeyCode::Char('d') => {
+                let Some(change) = self.selected_change().cloned() else {
+                    self.set_notice("there are no changes to discard".into(), true);
+                    return;
+                };
+                if change.has_unstaged() {
+                    self.screen = Screen::ConfirmDiscard(change);
+                } else {
+                    self.set_notice(
+                        format!(
+                            "{} has no unstaged changes to discard",
+                            change.display_path()
+                        ),
+                        true,
+                    );
+                }
             }
             KeyCode::Char('c') => {
                 if self.changes.iter().any(FileChange::is_staged) {
@@ -418,6 +437,22 @@ impl App {
                 {
                     message.push(character);
                 }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_discard_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('n') => self.screen = Screen::List,
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('d') => {
+                let change = match &self.screen {
+                    Screen::ConfirmDiscard(change) => change.clone(),
+                    _ => return,
+                };
+                self.screen = Screen::List;
+                let result = self.repo.discard(&change);
+                self.finish_action(result);
             }
             _ => {}
         }

@@ -36,10 +36,11 @@ against `/dev/null`.
 | --- | --- |
 | `↑` / `↓`, `j` / `k` | Move the selection |
 | `Enter` | Open the selected file's unified diff |
-| `a` | Stage the selected path |
+| `s` | Stage the selected path |
 | `u` | Unstage the selected path without discarding edits |
-| `A` | Stage all changes |
+| `S` | Stage all changes |
 | `U` | Unstage all changes without discarding edits |
+| `d` | Discard the selected path's unstaged changes after confirmation |
 | `c` | Commit staged changes with an inline message |
 | `r` | Refresh immediately |
 | `?` | Show help |
@@ -60,6 +61,10 @@ Gitwatch refreshes every second and preserves the selected path when possible.
 It delegates repository operations to the installed `git` executable, so
 ignore rules, hooks, submodules, and local Git configuration continue to work
 normally. Commit-hook and Git errors are shown in the interface.
+
+Discarding a tracked path restores its worktree content from the index and
+therefore preserves staged changes. Discarding an untracked path permanently
+deletes that file; both operations require confirmation.
 
 ## Command-line options
 
