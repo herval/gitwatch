@@ -27,18 +27,37 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => {}
-        [argument] if argument == "--help" || argument == "-h" => {
-            print_help();
-            return Ok(());
+    let mut base = None;
+    let mut branch_mode = false;
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--help" | "-h" => {
+                print_help();
+                return Ok(());
+            }
+            "--version" | "-V" => {
+                println!("gitwatch {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--all" | "-a" => branch_mode = true,
+            "--base" => {
+                base = Some(
+                    arguments
+                        .next()
+                        .context("--base needs a ref, for example --base origin/main")?,
+                );
+                branch_mode = true;
+            }
+            value if value.starts_with("--base=") => {
+                base = Some(value["--base=".len()..].to_owned());
+                branch_mode = true;
+            }
+            value if value.starts_with('-') => bail!("unknown argument {value:?}; try --help"),
+            _ => {
+                bail!("gitwatch does not accept a repository path; run it from inside a repository")
+            }
         }
-        [argument] if argument == "--version" || argument == "-V" => {
-            println!("gitwatch {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
-        }
-        [argument] => bail!("unknown argument {argument:?}; try --help"),
-        _ => bail!("gitwatch does not accept a repository path; run it from inside a repository"),
     }
 
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -46,8 +65,12 @@ fn run() -> Result<()> {
     }
 
     let repo = Repo::discover()?;
+    // Fail before taking over the screen, so a bad --base is readable.
+    if branch_mode {
+        repo.resolve_base(base.as_deref())?;
+    }
     let mut terminal = TerminalSession::start()?;
-    let mut app = App::new(repo);
+    let mut app = App::new(repo, base, branch_mode);
     let mut next_refresh = Instant::now() + REFRESH_INTERVAL;
 
     while !app.should_quit {
@@ -79,7 +102,7 @@ fn run() -> Result<()> {
 
 fn print_help() {
     println!(
-        "gitwatch {}\n\nA minimalist terminal UI for watching Git changes.\n\nUSAGE:\n    gitwatch\n\nRun gitwatch from anywhere inside the repository you want to watch.\nUse ? inside the application to see all keybindings.",
+        "gitwatch {}\n\nA minimalist terminal UI for watching Git changes.\n\nUSAGE:\n    gitwatch [--all] [--base <ref>]\n\nOPTIONS:\n    -a, --all       start showing every change on this branch since it\n                    forked, rather than just the working tree\n        --base <ref>\n                    compare against <ref> instead of the detected base\n                    branch; implies --all\n\nWithout --base, gitwatch tries origin/HEAD, then origin/main, origin/master,\nupstream/main, upstream/master, main, master, and develop.\n\nRun gitwatch from anywhere inside the repository you want to watch.\nPress a inside the application to toggle the two views, and ? to see all\nkeybindings.",
         env!("CARGO_PKG_VERSION")
     );
 }

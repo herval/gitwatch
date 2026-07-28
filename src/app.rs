@@ -6,7 +6,7 @@ use crate::diff::{
     DisplayLine, find_source_line, layout_diff, logical_index_at_visual, parse_unified_diff,
     visual_index_for_logical,
 };
-use crate::git::{FileChange, Repo};
+use crate::git::{BranchBase, FileChange, Repo};
 
 const MESSAGE_LIFETIME: Duration = Duration::from_secs(4);
 
@@ -92,6 +92,15 @@ pub enum Screen {
     ConfirmDiscard(FileChange),
 }
 
+/// Which set of changes the list is showing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ViewMode {
+    /// Uncommitted index and worktree state — the default.
+    Worktree,
+    /// Everything on this branch since it forked from its base.
+    Branch,
+}
+
 pub struct App {
     pub repo: Repo,
     pub branch: String,
@@ -100,10 +109,14 @@ pub struct App {
     pub screen: Screen,
     pub notice: Option<Notice>,
     pub should_quit: bool,
+    pub mode: ViewMode,
+    pub base: Option<BranchBase>,
+    pub base_error: Option<String>,
+    base_override: Option<String>,
 }
 
 impl App {
-    pub fn new(repo: Repo) -> Self {
+    pub fn new(repo: Repo, base_override: Option<String>, branch_mode: bool) -> Self {
         let branch = repo.branch();
         let mut app = Self {
             repo,
@@ -113,6 +126,14 @@ impl App {
             screen: Screen::List,
             notice: None,
             should_quit: false,
+            mode: if branch_mode {
+                ViewMode::Branch
+            } else {
+                ViewMode::Worktree
+            },
+            base: None,
+            base_error: None,
+            base_override,
         };
         app.refresh();
         app
@@ -128,7 +149,15 @@ impl App {
             screen: Screen::List,
             notice: None,
             should_quit: false,
+            mode: ViewMode::Worktree,
+            base: None,
+            base_error: None,
+            base_override: None,
         }
+    }
+
+    pub fn is_branch_mode(&self) -> bool {
+        self.mode == ViewMode::Branch
     }
 
     pub fn selected_change(&self) -> Option<&FileChange> {
@@ -140,7 +169,7 @@ impl App {
             Screen::Diff(diff) => Some(diff.path.clone()),
             _ => self.selected_change().map(|change| change.path.clone()),
         };
-        match self.repo.changes() {
+        match self.collect_changes() {
             Ok(changes) => {
                 self.changes = changes;
                 self.branch = self.repo.branch();
@@ -151,6 +180,66 @@ impl App {
                 self.refresh_open_diff();
             }
             Err(error) => self.set_notice(error.to_string(), true),
+        }
+    }
+
+    /// Re-resolves the fork point every refresh so commits landing on the base
+    /// branch show up. A base that will not resolve is reported in the list
+    /// body rather than the notice line, which refreshes once a second.
+    fn collect_changes(&mut self) -> anyhow::Result<Vec<FileChange>> {
+        if !self.is_branch_mode() {
+            self.base = None;
+            self.base_error = None;
+            return self.repo.changes();
+        }
+        match self.repo.resolve_base(self.base_override.as_deref()) {
+            Ok(base) => {
+                let changes = self.repo.branch_changes(&base)?;
+                self.base = Some(base);
+                self.base_error = None;
+                Ok(changes)
+            }
+            Err(error) => {
+                self.base = None;
+                self.base_error = Some(error.to_string());
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn toggle_mode(&mut self) {
+        self.mode = if self.is_branch_mode() {
+            ViewMode::Worktree
+        } else {
+            ViewMode::Branch
+        };
+        self.selected = 0;
+        self.refresh();
+        let message = match (self.mode, &self.base) {
+            (ViewMode::Branch, Some(base)) => format!("showing all changes vs {}", base.label),
+            (ViewMode::Branch, None) => "showing all changes".into(),
+            (ViewMode::Worktree, _) => "showing the working tree".into(),
+        };
+        self.set_notice(message, false);
+    }
+
+    /// Staging, discarding, and committing all act on the index, which the
+    /// branch view does not describe.
+    fn reject_in_branch_mode(&mut self, action: &str) -> bool {
+        if self.is_branch_mode() {
+            self.set_notice(
+                format!("cannot {action} while showing all changes — press a to go back"),
+                true,
+            );
+            return true;
+        }
+        false
+    }
+
+    fn diff_for(&self, change: &FileChange) -> anyhow::Result<String> {
+        match &self.base {
+            Some(base) if self.is_branch_mode() => self.repo.branch_diff(base, change),
+            _ => self.repo.diff(change),
         }
     }
 
@@ -197,7 +286,11 @@ impl App {
                 self.selected = self.changes.len().saturating_sub(1);
             }
             KeyCode::Enter => self.open_diff(),
+            KeyCode::Char('a') => self.toggle_mode(),
             KeyCode::Char('s') => {
+                if self.reject_in_branch_mode("stage") {
+                    return;
+                }
                 let result = self
                     .selected_change()
                     .cloned()
@@ -206,6 +299,9 @@ impl App {
                 self.finish_action(result);
             }
             KeyCode::Char('u') => {
+                if self.reject_in_branch_mode("unstage") {
+                    return;
+                }
                 let result = self
                     .selected_change()
                     .cloned()
@@ -214,6 +310,9 @@ impl App {
                 self.finish_action(result);
             }
             KeyCode::Char('S') => {
+                if self.reject_in_branch_mode("stage") {
+                    return;
+                }
                 let result = if self.changes.is_empty() {
                     Err(anyhow::anyhow!("there are no changes to stage"))
                 } else {
@@ -222,6 +321,9 @@ impl App {
                 self.finish_action(result);
             }
             KeyCode::Char('U') => {
+                if self.reject_in_branch_mode("unstage") {
+                    return;
+                }
                 let result = if self.changes.iter().any(FileChange::is_staged) {
                     self.repo.unstage_all()
                 } else {
@@ -230,6 +332,9 @@ impl App {
                 self.finish_action(result);
             }
             KeyCode::Char('d') => {
+                if self.reject_in_branch_mode("discard") {
+                    return;
+                }
                 let Some(change) = self.selected_change().cloned() else {
                     self.set_notice("there are no changes to discard".into(), true);
                     return;
@@ -247,6 +352,9 @@ impl App {
                 }
             }
             KeyCode::Char('c') => {
+                if self.reject_in_branch_mode("commit") {
+                    return;
+                }
                 if self.changes.iter().any(FileChange::is_staged) {
                     self.screen = Screen::Commit(String::new());
                 } else {
@@ -508,7 +616,7 @@ impl App {
         let Some(change) = self.selected_change().cloned() else {
             return;
         };
-        match self.repo.diff(&change) {
+        match self.diff_for(&change) {
             Ok(text) => {
                 self.screen = Screen::Diff(DiffView {
                     path: change.path.clone(),
@@ -564,8 +672,14 @@ impl App {
             .cloned();
         let result = current
             .as_ref()
-            .map(|change| self.repo.diff(change))
-            .unwrap_or_else(|| Ok("This path no longer has uncommitted changes.".into()));
+            .map(|change| self.diff_for(change))
+            .unwrap_or_else(|| {
+                Ok(if self.is_branch_mode() {
+                    "This path no longer differs from the branch base.".into()
+                } else {
+                    "This path no longer has uncommitted changes.".into()
+                })
+            });
         match result {
             Ok(text) => {
                 if let Screen::Diff(diff) = &mut self.screen {
@@ -620,7 +734,7 @@ mod tests {
         fs::write(directory.path().join("a.txt"), "a\n").unwrap();
         fs::write(directory.path().join("b.txt"), "b\n").unwrap();
 
-        let mut app = App::new(Repo::at(directory.path().to_owned()));
+        let mut app = App::new(Repo::at(directory.path().to_owned()), None, false);
         app.open_diff();
         assert_eq!(open_diff_path(&app), std::path::Path::new("a.txt"));
 
@@ -664,6 +778,74 @@ mod tests {
         };
         assert!(diff.wrap);
         assert_eq!(diff.horizontal, 0);
+    }
+
+    #[test]
+    fn toggling_shows_branch_changes_and_blocks_staging() {
+        let directory = tempfile::tempdir().unwrap();
+        for args in [
+            ["init", "-q", "--initial-branch=main"].as_slice(),
+            &["config", "user.name", "Gitwatch Tests"],
+            &["config", "user.email", "gitwatch@example.com"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(directory.path())
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(directory.path())
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        fs::write(directory.path().join("base.txt"), "base\n").unwrap();
+        git(&["add", "base.txt"]);
+        git(&["commit", "-qm", "initial"]);
+        git(&["checkout", "-qb", "feature"]);
+        fs::write(directory.path().join("committed.txt"), "committed\n").unwrap();
+        git(&["add", "committed.txt"]);
+        git(&["commit", "-qm", "on the branch"]);
+        fs::write(directory.path().join("dirty.txt"), "dirty\n").unwrap();
+
+        let mut app = App::new(Repo::at(directory.path().to_owned()), None, false);
+        assert_eq!(app.mode, ViewMode::Worktree);
+        assert_eq!(
+            app.changes.len(),
+            1,
+            "only the untracked file is uncommitted"
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(app.is_branch_mode());
+        assert_eq!(app.base.as_ref().unwrap().label, "main");
+        assert_eq!(app.changes.len(), 2, "the branch commit is included too");
+
+        // Staging cannot apply to a committed range, so it is refused outright.
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        let notice = app.notice.as_ref().unwrap();
+        assert!(notice.error);
+        assert!(notice.text.contains("cannot stage"), "{}", notice.text);
+        assert!(
+            app.changes.iter().all(|change| !change.is_staged()),
+            "the index was left alone"
+        );
+        assert!(matches!(app.screen, Screen::List), "no dialog was opened");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(app.mode, ViewMode::Worktree);
+        assert_eq!(app.changes.len(), 1);
+        assert!(app.base.is_none());
     }
 
     fn open_diff_path(app: &App) -> &std::path::Path {

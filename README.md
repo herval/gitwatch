@@ -42,9 +42,30 @@ against `/dev/null`.
 | `U` | Unstage all changes without discarding edits |
 | `d` | Discard the selected path's unstaged changes after confirmation |
 | `c` | Commit staged changes with an inline message |
+| `a` | Toggle between the working tree and all changes on the branch |
 | `r` | Refresh immediately |
 | `?` | Show help |
 | `q` | Quit |
+
+### All changes
+
+Press `a` to switch from the working tree to everything this branch has
+accumulated since it forked: its own commits, plus staged edits, unstaged edits,
+and untracked files. This is what a pull request from the branch would contain
+right now. The header names the base and the fork-point commit, for example
+`All changes 7 · vs origin/main (a1b2c3d)`, and each row is labeled `added`,
+`modified`, `deleted`, `renamed`, `copied`, `type changed`, or `untracked`.
+
+Staging, unstaging, discarding, and committing are unavailable in this view —
+they act on the index, which a committed range does not describe. Press `a`
+again to go back.
+
+The base is detected from `origin/HEAD`, then the first of `origin/main`,
+`origin/master`, `upstream/main`, `upstream/master`, `main`, `master`, and
+`develop` that exists. When you are already on the base branch, its upstream is
+used instead, so you see your unpushed commits. Pass `--base <ref>` to override
+the detection entirely. Diffs run against `git merge-base <base> HEAD`, so
+commits landing on the base branch after you forked are not counted as yours.
 
 ### Diff view
 
@@ -76,6 +97,8 @@ deletes that file; both operations require confirmation.
 ```text
 gitwatch --help
 gitwatch --version
+gitwatch --all                  # start in the all-changes view
+gitwatch --base origin/develop  # compare against a specific ref; implies --all
 ```
 
 Gitwatch intentionally operates on the current repository and does not accept

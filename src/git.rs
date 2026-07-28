@@ -21,6 +21,15 @@ impl DiffStat {
     }
 }
 
+/// Where a [`FileChange`] came from: the index/worktree pair reported by
+/// `git status`, or a single `git diff` record against the branch base.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ChangeSource {
+    #[default]
+    Worktree,
+    Branch,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileChange {
     pub path: PathBuf,
@@ -28,18 +37,26 @@ pub struct FileChange {
     pub index_status: char,
     pub worktree_status: char,
     pub stat: Option<DiffStat>,
+    pub source: ChangeSource,
 }
 
 impl FileChange {
+    pub fn is_branch(&self) -> bool {
+        self.source == ChangeSource::Branch
+    }
+
     pub fn is_untracked(&self) -> bool {
         self.index_status == '?' && self.worktree_status == '?'
     }
 
     pub fn is_staged(&self) -> bool {
-        !matches!(self.index_status, ' ' | '?' | '!')
+        !self.is_branch() && !matches!(self.index_status, ' ' | '?' | '!')
     }
 
     pub fn has_unstaged(&self) -> bool {
+        if self.is_branch() {
+            return false;
+        }
         self.is_untracked() || !matches!(self.worktree_status, ' ' | '?' | '!')
     }
 
@@ -70,6 +87,9 @@ impl FileChange {
         if self.is_untracked() {
             return "??".into();
         }
+        if self.is_branch() {
+            return format!("{} ", self.index_status);
+        }
         format!(
             "{}{}",
             visible_status(self.index_status),
@@ -78,14 +98,25 @@ impl FileChange {
     }
 
     pub fn state_label(&self) -> &'static str {
+        if self.is_untracked() {
+            return "untracked";
+        }
+        if self.is_branch() {
+            return match self.index_status {
+                'A' => "added",
+                'D' => "deleted",
+                'R' => "renamed",
+                'C' => "copied",
+                'T' => "type changed",
+                _ => "modified",
+            };
+        }
         if self.is_conflicted() {
             "conflict"
         } else if self.is_staged() && self.has_unstaged() {
             "staged + modified"
         } else if self.is_staged() {
             "staged"
-        } else if self.is_untracked() {
-            "untracked"
         } else {
             "modified"
         }
@@ -101,6 +132,28 @@ impl FileChange {
         paths
     }
 }
+
+/// The fork point a branch is compared against in "all changes" mode.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BranchBase {
+    /// The ref the base was detected from, shown in the interface.
+    pub label: String,
+    /// The merge-base commit that diffs actually run against.
+    pub commit: String,
+    /// An abbreviated `commit`, shown in the interface.
+    pub short: String,
+}
+
+/// Refs tried in order when no base is configured and `origin/HEAD` is unset.
+const BASE_CANDIDATES: [&str; 7] = [
+    "origin/main",
+    "origin/master",
+    "upstream/main",
+    "upstream/master",
+    "main",
+    "master",
+    "develop",
+];
 
 #[derive(Clone, Debug)]
 pub struct Repo {
@@ -175,6 +228,155 @@ impl Repo {
         Ok(changes)
     }
 
+    /// Works out which commit this branch forked from.
+    ///
+    /// `configured` short-circuits the detection chain, so `--base` always wins.
+    pub fn resolve_base(&self, configured: Option<&str>) -> Result<BranchBase> {
+        let label = match configured {
+            Some(reference) => {
+                if !self.resolves(reference) {
+                    bail!("{reference} is not a ref in this repository");
+                }
+                reference.to_owned()
+            }
+            None => self.detect_base()?,
+        };
+        let commit = self
+            .read_label(&["merge-base", &label, "HEAD"])
+            .filter(|value| !value.is_empty())
+            .with_context(|| {
+                format!("{label} and HEAD do not share history, so there is no fork point")
+            })?;
+        let short = self
+            .read_label(&["rev-parse", "--short", &commit])
+            .unwrap_or_else(|| commit.chars().take(7).collect());
+        Ok(BranchBase {
+            label,
+            commit,
+            short,
+        })
+    }
+
+    /// Every path that differs between the fork point and the working tree,
+    /// including untracked files, which no diff would report.
+    pub fn branch_changes(&self, base: &BranchBase) -> Result<Vec<FileChange>> {
+        let output =
+            self.git_read(&["diff", "--name-status", "-z", "--no-ext-diff", &base.commit])?;
+        let mut changes = parse_name_status(&output.stdout)?;
+
+        let output = self.git_read(&["diff", "--numstat", "-z", "--no-ext-diff", &base.commit])?;
+        let stats = parse_numstat(&output.stdout)?;
+        for change in &mut changes {
+            if let Some(stat) = stats.get(&path_bytes(&change.path)) {
+                change.stat = Some(stat.clone());
+            }
+        }
+
+        let output = self.git_read(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+        changes.extend(
+            parse_status(&output.stdout)?
+                .into_iter()
+                .filter_map(|mut change| {
+                    change.source = ChangeSource::Branch;
+                    change.is_untracked().then_some(change)
+                }),
+        );
+
+        changes.sort_by_key(|change| change.display_path().to_lowercase());
+        Ok(changes)
+    }
+
+    /// The patch for one path across the whole branch, fork point to worktree.
+    pub fn branch_diff(&self, base: &BranchBase, change: &FileChange) -> Result<String> {
+        if change.is_untracked() {
+            return Ok(format!(
+                "── UNTRACKED ──\n{}",
+                self.untracked_patch(change)?
+            ));
+        }
+        let mut args = vec![
+            OsString::from("diff"),
+            OsString::from("--no-color"),
+            OsString::from("--no-ext-diff"),
+            OsString::from(&base.commit),
+            OsString::from("--"),
+        ];
+        args.extend(change.pathspecs().into_iter().map(OsString::from));
+        let output = self.git_read_os(&args)?;
+        let patch = String::from_utf8_lossy(&output.stdout);
+        if patch.is_empty() {
+            Ok("No textual diff is available for this change.".into())
+        } else {
+            Ok(format!("── vs {} ──\n{patch}", base.label))
+        }
+    }
+
+    fn detect_base(&self) -> Result<String> {
+        let branch = self.branch();
+        let detected = self
+            .read_label(&[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "origin/HEAD",
+            ])
+            // Git echoes the argument back instead of failing when origin/HEAD is unset.
+            .filter(|value| value != "origin/HEAD" && !value.is_empty())
+            .or_else(|| {
+                BASE_CANDIDATES
+                    .iter()
+                    .find(|candidate| self.resolves(candidate))
+                    .map(|candidate| (*candidate).to_owned())
+            })
+            .context(
+                "could not work out which branch this one forked from; pass --base <ref> to choose",
+            )?;
+
+        // Standing on the base branch itself, its upstream is the useful comparison.
+        if short_ref(&detected) == branch
+            && let Some(upstream) = self
+                .read_label(&[
+                    "rev-parse",
+                    "--abbrev-ref",
+                    "--symbolic-full-name",
+                    "@{upstream}",
+                ])
+                .filter(|value| !value.is_empty())
+        {
+            return Ok(upstream);
+        }
+        Ok(detected)
+    }
+
+    fn resolves(&self, reference: &str) -> bool {
+        self.command()
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{reference}^{{commit}}"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// Untracked files have nothing to diff against, so compare them to nothing.
+    fn untracked_patch(&self, change: &FileChange) -> Result<String> {
+        let mut command = self.command();
+        command.args(["diff", "--no-index", "--no-color", "--no-ext-diff", "--"]);
+        command.arg(null_device()).arg(&change.path);
+        let output = command
+            .output()
+            .context("could not generate untracked diff")?;
+        // git diff --no-index returns 1 when it successfully finds differences.
+        if !output.status.success() && output.status.code() != Some(1) {
+            return command_error("git diff", &output);
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
     pub fn diff(&self, change: &FileChange) -> Result<String> {
         let mut sections = Vec::new();
         if change.is_staged() {
@@ -194,18 +396,10 @@ impl Repo {
             }
         }
         if change.is_untracked() {
-            let mut command = self.command();
-            command.args(["diff", "--no-index", "--no-color", "--no-ext-diff", "--"]);
-            command.arg(null_device()).arg(&change.path);
-            let output = command
-                .output()
-                .context("could not generate untracked diff")?;
-            // git diff --no-index returns 1 when it successfully finds differences.
-            if !output.status.success() && output.status.code() != Some(1) {
-                return command_error("git diff", &output);
-            }
-            let patch = String::from_utf8_lossy(&output.stdout);
-            sections.push(format!("── UNTRACKED ──\n{patch}"));
+            sections.push(format!(
+                "── UNTRACKED ──\n{}",
+                self.untracked_patch(change)?
+            ));
         }
 
         if sections.is_empty() {
@@ -475,10 +669,57 @@ fn parse_status(bytes: &[u8]) -> Result<Vec<FileChange>> {
             index_status,
             worktree_status,
             stat: None,
+            source: ChangeSource::Worktree,
         });
         index += 1;
     }
     Ok(changes)
+}
+
+/// Parses `git diff --name-status -z`, whose records are unlike porcelain
+/// status: the status has no trailing space, and rename or copy records carry a
+/// similarity score followed by both paths.
+fn parse_name_status(bytes: &[u8]) -> Result<Vec<FileChange>> {
+    let fields: Vec<&[u8]> = bytes.split(|byte| *byte == 0).collect();
+    let mut changes = Vec::new();
+    let mut index = 0;
+    while index < fields.len() {
+        let field = fields[index];
+        if field.is_empty() {
+            index += 1;
+            continue;
+        }
+        let status = field[0] as char;
+        let next_path = |index: &mut usize| -> Result<PathBuf> {
+            *index += 1;
+            fields
+                .get(*index)
+                .filter(|value| !value.is_empty())
+                .map(|value| bytes_path(value))
+                .context("git returned an incomplete name-status record")
+        };
+        let (path, original_path) = if matches!(status, 'R' | 'C') {
+            let original = next_path(&mut index)?;
+            (next_path(&mut index)?, Some(original))
+        } else {
+            (next_path(&mut index)?, None)
+        };
+        changes.push(FileChange {
+            path,
+            original_path,
+            index_status: status,
+            worktree_status: ' ',
+            stat: None,
+            source: ChangeSource::Branch,
+        });
+        index += 1;
+    }
+    Ok(changes)
+}
+
+/// `origin/main` and `refs/heads/main` both name the branch `main`.
+fn short_ref(reference: &str) -> &str {
+    reference.rsplit('/').next().unwrap_or(reference)
 }
 
 fn parse_numstat(bytes: &[u8]) -> Result<HashMap<Vec<u8>, DiffStat>> {
@@ -602,6 +843,7 @@ mod tests {
             index_status: 'M',
             worktree_status: 'M',
             stat: None,
+            source: ChangeSource::Worktree,
         };
         assert!(mixed.is_staged());
         assert!(mixed.has_unstaged());
@@ -791,6 +1033,120 @@ mod tests {
             .unwrap();
         repo.discard(&untracked).unwrap();
         assert!(!untracked_path.exists());
+    }
+
+    #[test]
+    fn parses_name_status_records_including_renames() {
+        let parsed =
+            parse_name_status(b"M\0a.txt\0R100\0old.rs\0new.rs\0A\0new.txt\0D\0gone.txt\0")
+                .unwrap();
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].path, PathBuf::from("a.txt"));
+        assert_eq!(parsed[0].state_label(), "modified");
+        assert_eq!(parsed[1].path, PathBuf::from("new.rs"));
+        assert_eq!(parsed[1].original_path, Some(PathBuf::from("old.rs")));
+        assert_eq!(parsed[1].state_label(), "renamed");
+        assert_eq!(parsed[2].state_label(), "added");
+        assert_eq!(parsed[3].state_label(), "deleted");
+        // Branch changes are never stageable, whatever letter they carry.
+        assert!(parsed.iter().all(|change| !change.is_staged()));
+        assert!(parsed.iter().all(|change| !change.has_unstaged()));
+    }
+
+    #[test]
+    fn branch_changes_span_commits_staging_and_untracked_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = init_repo(directory.path());
+        fs::write(directory.path().join("base.txt"), "base\n").unwrap();
+        git(directory.path(), &["add", "base.txt"]);
+        git(directory.path(), &["commit", "-qm", "initial"]);
+        git(directory.path(), &["checkout", "-qb", "feature"]);
+
+        fs::write(directory.path().join("committed.txt"), "committed\n").unwrap();
+        git(directory.path(), &["add", "committed.txt"]);
+        git(directory.path(), &["commit", "-qm", "on the branch"]);
+        fs::write(directory.path().join("staged.txt"), "staged\n").unwrap();
+        git(directory.path(), &["add", "staged.txt"]);
+        fs::write(directory.path().join("base.txt"), "base edited\n").unwrap();
+        fs::write(directory.path().join("loose.txt"), "loose\n").unwrap();
+
+        let base = repo.resolve_base(None).unwrap();
+        assert_eq!(base.label, "main");
+        let changes = repo.branch_changes(&base).unwrap();
+        let labelled: Vec<(String, &str)> = changes
+            .iter()
+            .map(|change| (change.display_path(), change.state_label()))
+            .collect();
+        assert_eq!(
+            labelled,
+            vec![
+                ("base.txt".into(), "modified"),
+                ("committed.txt".into(), "added"),
+                ("loose.txt".into(), "untracked"),
+                ("staged.txt".into(), "added"),
+            ]
+        );
+
+        // The committed file is invisible to the working-tree view but present here.
+        assert!(
+            !repo
+                .changes()
+                .unwrap()
+                .iter()
+                .any(|change| change.path == Path::new("committed.txt"))
+        );
+        let committed = changes
+            .iter()
+            .find(|change| change.path == Path::new("committed.txt"))
+            .unwrap();
+        let patch = repo.branch_diff(&base, committed).unwrap();
+        assert!(patch.contains("── vs main ──"));
+        assert!(patch.contains("+committed"));
+
+        let loose = changes
+            .iter()
+            .find(|change| change.path == Path::new("loose.txt"))
+            .unwrap();
+        assert!(repo.branch_diff(&base, loose).unwrap().contains("+loose"));
+    }
+
+    #[test]
+    fn base_detection_falls_back_and_reports_unknown_refs() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = init_repo(directory.path());
+        fs::write(directory.path().join("file.txt"), "one\n").unwrap();
+        git(directory.path(), &["add", "file.txt"]);
+        git(directory.path(), &["commit", "-qm", "initial"]);
+        git(directory.path(), &["checkout", "-qb", "feature"]);
+
+        // No remote and no origin/HEAD, so the candidate list has to carry it.
+        assert_eq!(repo.resolve_base(None).unwrap().label, "main");
+        assert_eq!(repo.resolve_base(Some("main")).unwrap().label, "main");
+        let error = repo
+            .resolve_base(Some("origin/nope"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("origin/nope"), "{error}");
+    }
+
+    #[test]
+    fn standing_on_the_base_branch_has_no_branch_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = init_repo(directory.path());
+        fs::write(directory.path().join("file.txt"), "one\n").unwrap();
+        git(directory.path(), &["add", "file.txt"]);
+        git(directory.path(), &["commit", "-qm", "initial"]);
+
+        let base = repo.resolve_base(None).unwrap();
+        assert_eq!(base.label, "main");
+        assert!(repo.branch_changes(&base).unwrap().is_empty());
+    }
+
+    fn init_repo(path: &Path) -> Repo {
+        git(path, &["init", "-q", "--initial-branch=main"]);
+        git(path, &["config", "user.name", "Gitwatch Tests"]);
+        git(path, &["config", "user.email", "gitwatch@example.com"]);
+        Repo::at(path.to_owned())
     }
 
     fn git(path: &Path, args: &[&str]) {

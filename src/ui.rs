@@ -65,23 +65,19 @@ fn draw_list(frame: &mut Frame<'_>, app: &App) {
                 Span::styled(root, Style::default().add_modifier(Modifier::BOLD)),
                 Span::styled(format!("  {}", app.branch), Style::default().fg(MUTED)),
             ]),
-            Line::from(vec![
-                Span::styled("Changes", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(
-                    format!(" {}", app.changes.len()),
-                    Style::default().fg(MUTED),
-                ),
-            ]),
+            summary_line(app),
         ]),
         header,
     );
 
     if app.changes.is_empty() {
+        let (text, color) = empty_state(app);
         frame.render_widget(
-            Paragraph::new("Working tree clean — watching for changes")
-                .style(Style::default().fg(MUTED))
-                .alignment(Alignment::Center),
-            vertically_centered(body, 1),
+            Paragraph::new(text)
+                .style(Style::default().fg(color))
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: false }),
+            vertically_centered(body, 2),
         );
     } else {
         let rows = app.changes.iter().map(change_row);
@@ -106,26 +102,34 @@ fn draw_list(frame: &mut Frame<'_>, app: &App) {
         frame.render_stateful_widget(table, body, &mut state);
     }
 
-    let help = Line::from(vec![
-        key("Enter"),
-        label(" diff   "),
-        key("s"),
-        label(" stage   "),
-        key("u"),
-        label(" unstage   "),
-        key("S"),
-        label(" stage all   "),
-        key("U"),
-        label(" unstage all   "),
-        key("d"),
-        label(" discard   "),
-        key("c"),
-        label(" commit   "),
-        key("?"),
-        label(" help   "),
-        key("q"),
-        label(" quit"),
-    ]);
+    let mut spans = vec![key("Enter"), label(" diff   ")];
+    if app.is_branch_mode() {
+        spans.extend([
+            key("a"),
+            label(" working tree   "),
+            key("r"),
+            label(" refresh   "),
+        ]);
+    } else {
+        spans.extend([
+            key("s"),
+            label(" stage   "),
+            key("u"),
+            label(" unstage   "),
+            key("S"),
+            label(" stage all   "),
+            key("U"),
+            label(" unstage all   "),
+            key("d"),
+            label(" discard   "),
+            key("c"),
+            label(" commit   "),
+            key("a"),
+            label(" all changes   "),
+        ]);
+    }
+    spans.extend([key("?"), label(" help   "), key("q"), label(" quit")]);
+    let help = Line::from(spans);
     let message = if let Some(notice) = &app.notice {
         Line::styled(
             format!("{} {}", if notice.error { "!" } else { "✓" }, notice.text),
@@ -144,11 +148,53 @@ fn draw_list(frame: &mut Frame<'_>, app: &App) {
     frame.render_widget(Paragraph::new(vec![help, message]), footer);
 }
 
+/// The second header line: what the list is showing, and against what.
+fn summary_line(app: &App) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled(
+            if app.is_branch_mode() {
+                "All changes"
+            } else {
+                "Changes"
+            },
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {}", app.changes.len()),
+            Style::default().fg(MUTED),
+        ),
+    ];
+    if let Some(base) = app.base.as_ref().filter(|_| app.is_branch_mode()) {
+        spans.push(Span::styled(
+            format!("  ·  vs {} ({})", base.label, base.short),
+            Style::default().fg(ACCENT),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn empty_state(app: &App) -> (String, Color) {
+    if let Some(error) = &app.base_error {
+        return (error.clone(), Color::Red);
+    }
+    match app.base.as_ref().filter(|_| app.is_branch_mode()) {
+        Some(base) => (format!("No changes compared to {}", base.label), MUTED),
+        None => ("Working tree clean — watching for changes".into(), MUTED),
+    }
+}
+
 fn change_row(change: &FileChange) -> Row<'static> {
-    let status_color = if change.is_conflicted() {
-        Color::Red
-    } else if change.is_untracked() {
+    let status_color = if change.is_untracked() {
         MUTED
+    } else if change.is_branch() {
+        match change.index_status {
+            'A' => Color::Green,
+            'D' => Color::Red,
+            'R' | 'C' => Color::Cyan,
+            _ => Color::Blue,
+        }
+    } else if change.is_conflicted() {
+        Color::Red
     } else if change.is_staged() {
         Color::Green
     } else {
@@ -197,6 +243,11 @@ fn draw_diff(frame: &mut Frame<'_>, app: &mut App) {
         .notice
         .as_ref()
         .map(|notice| (notice.text.clone(), notice.error));
+    let base_label = app
+        .base
+        .as_ref()
+        .filter(|_| app.is_branch_mode())
+        .map(|base| format!("  vs {}", base.label));
     let Screen::Diff(diff) = &mut app.screen else {
         return;
     };
@@ -238,6 +289,7 @@ fn draw_diff(frame: &mut Frame<'_>, app: &mut App) {
                     diff.title.clone(),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
+                Span::styled(base_label.unwrap_or_default(), Style::default().fg(ACCENT)),
             ]),
             source_location(
                 &displayed_lines,
@@ -439,7 +491,7 @@ fn highlighted_line(line: &str, style: Style, query: Option<&str>) -> Line<'stat
 }
 
 fn draw_help(frame: &mut Frame<'_>) {
-    let area = centered_rect(frame.area(), 62, 20);
+    let area = centered_rect(frame.area(), 66, 22);
     frame.render_widget(Clear, area);
     let text = vec![
         Line::styled(
@@ -449,6 +501,7 @@ fn draw_help(frame: &mut Frame<'_>) {
         Line::raw(""),
         help_line("↑/↓, j/k", "select a changed path"),
         help_line("Enter", "view its staged and unstaged patches"),
+        help_line("a", "toggle every change on this branch since it forked"),
         help_line("s / u", "stage or unstage the selected path"),
         help_line("S / U", "stage or unstage all paths"),
         help_line("d", "discard unstaged changes in the selected path"),
@@ -457,6 +510,10 @@ fn draw_help(frame: &mut Frame<'_>) {
         help_line("?", "show or close this help"),
         help_line("q", "quit"),
         Line::raw(""),
+        Line::styled(
+            "Staging, discarding and committing are unavailable while showing all changes.",
+            Style::default().fg(MUTED),
+        ),
         Line::styled("Esc, ? or q closes help", Style::default().fg(MUTED)),
     ];
     frame.render_widget(
@@ -618,12 +675,56 @@ mod tests {
                 deletions: 1,
                 binary: false,
             }),
+            source: crate::git::ChangeSource::Worktree,
         };
         let mut app = App::test(Repo::at(PathBuf::from("/tmp/project")), vec![change]);
         let rendered = render(&mut app, 100, 12);
         assert!(rendered.contains("src/main.rs"));
         assert!(rendered.contains("+3 -1"));
         assert!(rendered.contains("commit"));
+    }
+
+    #[test]
+    fn branch_mode_names_the_base_and_hides_staging_keys() {
+        let change = FileChange {
+            path: PathBuf::from("src/main.rs"),
+            original_path: None,
+            index_status: 'A',
+            worktree_status: ' ',
+            stat: None,
+            source: crate::git::ChangeSource::Branch,
+        };
+        let mut app = App::test(Repo::at(PathBuf::from("/tmp/project")), vec![change]);
+        app.mode = crate::app::ViewMode::Branch;
+        app.base = Some(crate::git::BranchBase {
+            label: "origin/main".into(),
+            commit: "a1b2c3d4e5f6".into(),
+            short: "a1b2c3d".into(),
+        });
+
+        let rendered = render(&mut app, 100, 12);
+        assert!(rendered.contains("All changes"));
+        assert!(rendered.contains("vs origin/main (a1b2c3d)"));
+        assert!(rendered.contains("added"));
+        assert!(rendered.contains("working tree"));
+        assert!(!rendered.contains("stage"), "{rendered}");
+        assert!(!rendered.contains("commit"), "{rendered}");
+    }
+
+    #[test]
+    fn branch_mode_empty_state_names_the_base() {
+        let mut app = App::test(Repo::at(PathBuf::from("/tmp/project")), vec![]);
+        app.mode = crate::app::ViewMode::Branch;
+        app.base = Some(crate::git::BranchBase {
+            label: "origin/main".into(),
+            commit: "a1b2c3d4e5f6".into(),
+            short: "a1b2c3d".into(),
+        });
+        assert!(render(&mut app, 80, 10).contains("No changes compared to origin/main"));
+
+        app.base = None;
+        app.base_error = Some("origin/nope is not a ref in this repository".into());
+        assert!(render(&mut app, 80, 10).contains("is not a ref"));
     }
 
     #[test]
